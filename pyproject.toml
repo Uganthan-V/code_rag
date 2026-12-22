@@ -1,0 +1,15 @@
+[project]
+name = "code-rag"
+version = "0.1.0"
+description = "Incremental semantic code index using CocoIndex Tree-sitter, SentenceTransformers, pgvector, and FastMCP"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "cocoindex[embeddings]>=0.1.0",
+    "sentence-transformers>=3.0.0",
+    "psycopg[binary]>=3.2.0",
+    "fastmcp>=2.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
