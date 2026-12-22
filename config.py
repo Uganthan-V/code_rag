@@ -14,9 +14,23 @@ DATABASE_URL: str = os.getenv(
     "COCOINDEX_DATABASE_URL",
     "postgres://postgres:postgres@localhost:5439/codebase_index",
 )
-TARGET_REPO_PATH: Path = Path(
-    os.getenv("REPO_PATH") or os.getenv("TARGET_REPO_PATH") or "."
-).resolve()
+_raw_repos = (
+    os.getenv("REPO_PATHS")
+    or os.getenv("REPO_PATH")
+    or os.getenv("TARGET_REPO_PATH")
+    or r"c:\dev\sourcing\livekit-airecruiter,c:\dev\sourcing\Built_site"
+)
+REPOS: dict[str, Path] = {}
+for _entry in _raw_repos.split(","):
+    _cleaned = _entry.strip()
+    if _cleaned:
+        _p = Path(_cleaned).resolve()
+        REPOS[_p.name] = _p
+
+DEFAULT_REPO_NAME: str = (
+    "livekit-airecruiter" if "livekit-airecruiter" in REPOS else next(iter(REPOS))
+)
+TARGET_REPO_PATH: Path = REPOS[DEFAULT_REPO_NAME]
 EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
 EMBEDDING_DIM: int = int(os.getenv("EMBEDDING_DIM", "384"))
 TABLE_NAME: str = os.getenv("TABLE_NAME", "code_embeddings")

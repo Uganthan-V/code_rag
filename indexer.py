@@ -23,9 +23,9 @@ from config import (
     INDEX_EXTENSIONS,
     MAX_FILE_BYTES,
     MIN_CHUNK_SIZE,
+    REPOS,
     SKIP_DIRS,
     TABLE_NAME,
-    TARGET_REPO_PATH,
 )
 from db import (
     _vector_literal,
@@ -90,6 +90,7 @@ def _sha256_bytes(data: bytes) -> str:
 
 async def _index_single_file(
     conn: Any,
+    repo_name: str,
     rel_path: str,
     abs_path: Path,
     file_hash: str,
@@ -119,6 +120,7 @@ async def _index_single_file(
         )
         rows_to_insert = [
             (
+                repo_name,
                 rel_path,
                 idx,
                 language,
@@ -131,43 +133,65 @@ async def _index_single_file(
         ]
 
     with conn.cursor() as cur:
-        cur.execute(f"DELETE FROM {TABLE_NAME} WHERE file_path = %s;", (rel_path,))
+        cur.execute(
+            f"DELETE FROM {TABLE_NAME} WHERE repo = %s AND file_path = %s;",
+            (repo_name, rel_path),
+        )
         if rows_to_insert:
             cur.executemany(
                 f"""
                 INSERT INTO {TABLE_NAME}
-                    (file_path, chunk_index, language, start_line, end_line, code, embedding)
-                VALUES (%s, %s, %s, %s, %s, %s, %s::vector);
+                    (repo, file_path, chunk_index, language, start_line, end_line, code, embedding)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::vector);
                 """,
                 rows_to_insert,
             )
         cur.execute(
             """
-            INSERT INTO indexed_files (file_path, sha256, language, chunk_count, updated_at)
-            VALUES (%s, %s, %s, %s, NOW())
-            ON CONFLICT (file_path) DO UPDATE SET
+            INSERT INTO indexed_files (repo, file_path, sha256, language, chunk_count, updated_at)
+            VALUES (%s, %s, %s, %s, %s, NOW())
+            ON CONFLICT (repo, file_path) DO UPDATE SET
                 sha256 = EXCLUDED.sha256,
                 language = EXCLUDED.language,
                 chunk_count = EXCLUDED.chunk_count,
                 updated_at = NOW();
             """,
-            (rel_path, file_hash, language, len(rows_to_insert)),
+            (repo_name, rel_path, file_hash, language, len(rows_to_insert)),
         )
     conn.commit()
     return len(rows_to_insert)
 
 
-async def sync_index_async(*, full: bool = False, quiet: bool = False) -> dict[str, int | float]:
-    """Incrementally sync TARGET_REPO_PATH into pgvector."""
+def _resolve_target_repos(repo: str | None) -> dict[str, Path]:
+    if not repo or repo in ("all", "*"):
+        return dict(REPOS)
+    if repo not in REPOS:
+        raise ValueError(f"Unknown repo '{repo}'. Configured: {list(REPOS.keys())}")
+    return {repo: REPOS[repo]}
+
+
+def _match_repo_for_path(abs_path: Path) -> tuple[str, str] | None:
+    resolved = abs_path.resolve()
+    for repo_name, repo_root in REPOS.items():
+        try:
+            rel = resolved.relative_to(repo_root).as_posix()
+            return repo_name, rel
+        except ValueError:
+            continue
+    return None
+
+
+async def sync_index_async(
+    *,
+    full: bool = False,
+    quiet: bool = False,
+    repo: str | None = None,
+) -> dict[str, int | float]:
+    """Incrementally sync one or all configured REPOS into pgvector."""
     t0 = time.perf_counter()
-    if not TARGET_REPO_PATH.exists():
-        raise FileNotFoundError(f"Target repo not found: {TARGET_REPO_PATH}")
+    target_repos = _resolve_target_repos(repo)
 
-    files = iter_source_files(TARGET_REPO_PATH)
-    rel_map: dict[str, Path] = {
-        p.relative_to(TARGET_REPO_PATH).as_posix(): p for p in files
-    }
-
+    scanned = 0
     added_or_updated = 0
     skipped = 0
     deleted = 0
@@ -175,60 +199,72 @@ async def sync_index_async(*, full: bool = False, quiet: bool = False) -> dict[s
 
     with get_connection() as conn:
         ensure_schema(conn)
-        with conn.cursor() as cur:
-            cur.execute("SELECT file_path, sha256 FROM indexed_files;")
-            existing_hashes = {r["file_path"]: r["sha256"] for r in cur.fetchall()}
-
-        # Prune deleted or newly-ignored files
-        stale_paths = set(existing_hashes.keys()) - set(rel_map.keys())
-        if stale_paths:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"DELETE FROM {TABLE_NAME} WHERE file_path = ANY(%s);",
-                    (list(stale_paths),),
-                )
-                cur.execute(
-                    "DELETE FROM indexed_files WHERE file_path = ANY(%s);",
-                    (list(stale_paths),),
-                )
-            conn.commit()
-            deleted = len(stale_paths)
-
-        # Warm up embedder once before loop
         get_embedder()
 
-        total_files = len(rel_map)
-        for i, (rel_path, abs_path) in enumerate(rel_map.items(), start=1):
-            try:
-                raw = abs_path.read_bytes()
-            except OSError:
-                continue
+        for repo_name, repo_root in target_repos.items():
+            if not repo_root.exists():
+                raise FileNotFoundError(f"Target repo not found: {repo_root}")
 
-            file_hash = _sha256_bytes(raw)
-            if not full and existing_hashes.get(rel_path) == file_hash:
-                skipped += 1
-                continue
+            files = iter_source_files(repo_root)
+            rel_map: dict[str, Path] = {
+                p.relative_to(repo_root).as_posix(): p for p in files
+            }
+            scanned += len(rel_map)
 
-            text = raw.decode("utf-8", errors="ignore")
-            if not text.strip():
-                skipped += 1
-                continue
-
-            n_chunks = await _index_single_file(conn, rel_path, abs_path, file_hash, text)
-            added_or_updated += 1
-            total_chunks += n_chunks
-
-            if not quiet and (added_or_updated % 25 == 0 or i == total_files):
-                elapsed = time.perf_counter() - t0
-                print(
-                    f"[{i}/{total_files}] updated={added_or_updated} skipped={skipped} "
-                    f"chunks={total_chunks} ({elapsed:.1f}s)",
-                    flush=True,
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT file_path, sha256 FROM indexed_files WHERE repo = %s;",
+                    (repo_name,),
                 )
+                existing_hashes = {r["file_path"]: r["sha256"] for r in cur.fetchall()}
+
+            # Prune deleted or newly-ignored files only within this repo
+            stale_paths = set(existing_hashes.keys()) - set(rel_map.keys())
+            if stale_paths:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"DELETE FROM {TABLE_NAME} WHERE repo = %s AND file_path = ANY(%s);",
+                        (repo_name, list(stale_paths)),
+                    )
+                    cur.execute(
+                        "DELETE FROM indexed_files WHERE repo = %s AND file_path = ANY(%s);",
+                        (repo_name, list(stale_paths)),
+                    )
+                conn.commit()
+                deleted += len(stale_paths)
+
+            total_files = len(rel_map)
+            for i, (rel_path, abs_path) in enumerate(rel_map.items(), start=1):
+                try:
+                    raw = abs_path.read_bytes()
+                except OSError:
+                    continue
+
+                file_hash = _sha256_bytes(raw)
+                if not full and existing_hashes.get(rel_path) == file_hash:
+                    skipped += 1
+                    continue
+
+                text = raw.decode("utf-8", errors="ignore")
+                if not text.strip():
+                    skipped += 1
+                    continue
+
+                n_chunks = await _index_single_file(conn, repo_name, rel_path, abs_path, file_hash, text)
+                added_or_updated += 1
+                total_chunks += n_chunks
+
+                if not quiet and (added_or_updated % 25 == 0 or i == total_files):
+                    elapsed = time.perf_counter() - t0
+                    print(
+                        f"[{repo_name} {i}/{total_files}] updated={added_or_updated} "
+                        f"skipped={skipped} chunks={total_chunks} ({elapsed:.1f}s)",
+                        flush=True,
+                    )
 
     elapsed = round(time.perf_counter() - t0, 2)
     return {
-        "scanned": len(rel_map),
+        "scanned": scanned,
         "updated": added_or_updated,
         "skipped": skipped,
         "deleted": deleted,
@@ -237,7 +273,12 @@ async def sync_index_async(*, full: bool = False, quiet: bool = False) -> dict[s
     }
 
 
-def sync_index(*, full: bool = False, quiet: bool = False) -> dict[str, int | float]:
+def sync_index(
+    *,
+    full: bool = False,
+    quiet: bool = False,
+    repo: str | None = None,
+) -> dict[str, int | float]:
     """Synchronous wrapper for sync_index_async with non-overlapping lock + pending_rerun."""
     global _pending_rerun
     if not _sync_lock.acquire(blocking=False):
@@ -245,14 +286,14 @@ def sync_index(*, full: bool = False, quiet: bool = False) -> dict[str, int | fl
             _pending_rerun = True
         return {"queued": 1}
     try:
-        res = asyncio.run(sync_index_async(full=full, quiet=quiet))
+        res = asyncio.run(sync_index_async(full=full, quiet=quiet, repo=repo))
         while True:
             with _pending_lock:
                 if not _pending_rerun:
                     break
                 _pending_rerun = False
                 _pending_paths.clear()
-            res = asyncio.run(sync_index_async(full=False, quiet=True))
+            res = asyncio.run(sync_index_async(full=False, quiet=True, repo=repo))
         return res
     finally:
         _sync_lock.release()
@@ -261,18 +302,17 @@ def sync_index(*, full: bool = False, quiet: bool = False) -> dict[str, int | fl
 async def sync_paths_async(changed_paths: list[Path] | set[Path]) -> dict[str, int | float]:
     """Fast path: only re-index or delete the specific paths reported by watchfiles."""
     t0 = time.perf_counter()
-    unique_paths = {Path(p).resolve() for p in changed_paths}
-    rel_map: dict[str, Path] = {}
-    for p in unique_paths:
-        try:
-            rel = p.relative_to(TARGET_REPO_PATH).as_posix()
-        except ValueError:
-            continue
-        rel_map[rel] = p
+    by_repo: dict[str, dict[str, Path]] = {}
+    for p in changed_paths:
+        matched = _match_repo_for_path(Path(p))
+        if matched:
+            repo_name, rel = matched
+            by_repo.setdefault(repo_name, {})[rel] = Path(p).resolve()
 
-    if not rel_map:
+    if not by_repo:
         return {"scanned": 0, "updated": 0, "skipped": 0, "deleted": 0, "chunks_written": 0, "elapsed_sec": 0.0}
 
+    scanned = 0
     updated = 0
     skipped = 0
     deleted = 0
@@ -280,53 +320,61 @@ async def sync_paths_async(changed_paths: list[Path] | set[Path]) -> dict[str, i
 
     with get_connection() as conn:
         ensure_schema(conn)
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT file_path, sha256 FROM indexed_files WHERE file_path = ANY(%s);",
-                (list(rel_map.keys()),),
-            )
-            existing_hashes = {r["file_path"]: r["sha256"] for r in cur.fetchall()}
-
-        to_delete: list[str] = []
-        to_process: list[tuple[str, Path]] = []
-        for rel_path, abs_path in rel_map.items():
-            if not abs_path.exists() or not _should_index_file(abs_path):
-                if rel_path in existing_hashes:
-                    to_delete.append(rel_path)
-                else:
-                    skipped += 1
-            else:
-                to_process.append((rel_path, abs_path))
-
-        if to_delete:
+        for repo_name, rel_map in by_repo.items():
+            scanned += len(rel_map)
             with conn.cursor() as cur:
-                cur.execute(f"DELETE FROM {TABLE_NAME} WHERE file_path = ANY(%s);", (to_delete,))
-                cur.execute("DELETE FROM indexed_files WHERE file_path = ANY(%s);", (to_delete,))
-            conn.commit()
-            deleted = len(to_delete)
+                cur.execute(
+                    "SELECT file_path, sha256 FROM indexed_files WHERE repo = %s AND file_path = ANY(%s);",
+                    (repo_name, list(rel_map.keys())),
+                )
+                existing_hashes = {r["file_path"]: r["sha256"] for r in cur.fetchall()}
 
-        if to_process:
-            get_embedder()
-            for rel_path, abs_path in to_process:
-                try:
-                    raw = abs_path.read_bytes()
-                except OSError:
-                    skipped += 1
-                    continue
-                file_hash = _sha256_bytes(raw)
-                if existing_hashes.get(rel_path) == file_hash:
-                    skipped += 1
-                    continue
-                text = raw.decode("utf-8", errors="ignore")
-                if not text.strip():
-                    skipped += 1
-                    continue
-                n_chunks = await _index_single_file(conn, rel_path, abs_path, file_hash, text)
-                updated += 1
-                total_chunks += n_chunks
+            to_delete: list[str] = []
+            to_process: list[tuple[str, Path]] = []
+            for rel_path, abs_path in rel_map.items():
+                if not abs_path.exists() or not _should_index_file(abs_path):
+                    if rel_path in existing_hashes:
+                        to_delete.append(rel_path)
+                    else:
+                        skipped += 1
+                else:
+                    to_process.append((rel_path, abs_path))
+
+            if to_delete:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"DELETE FROM {TABLE_NAME} WHERE repo = %s AND file_path = ANY(%s);",
+                        (repo_name, to_delete),
+                    )
+                    cur.execute(
+                        "DELETE FROM indexed_files WHERE repo = %s AND file_path = ANY(%s);",
+                        (repo_name, to_delete),
+                    )
+                conn.commit()
+                deleted += len(to_delete)
+
+            if to_process:
+                get_embedder()
+                for rel_path, abs_path in to_process:
+                    try:
+                        raw = abs_path.read_bytes()
+                    except OSError:
+                        skipped += 1
+                        continue
+                    file_hash = _sha256_bytes(raw)
+                    if existing_hashes.get(rel_path) == file_hash:
+                        skipped += 1
+                        continue
+                    text = raw.decode("utf-8", errors="ignore")
+                    if not text.strip():
+                        skipped += 1
+                        continue
+                    n_chunks = await _index_single_file(conn, repo_name, rel_path, abs_path, file_hash, text)
+                    updated += 1
+                    total_chunks += n_chunks
 
     return {
-        "scanned": len(rel_map),
+        "scanned": scanned,
         "updated": updated,
         "skipped": skipped,
         "deleted": deleted,
@@ -372,12 +420,13 @@ def watch_index() -> None:
     while True:
         try:
             wait_for_db()
-            print(f"Initial sync for {TARGET_REPO_PATH}...", flush=True)
+            watch_roots = [p for p in REPOS.values() if p.exists()]
+            print(f"Initial sync for { {k: str(v) for k, v in REPOS.items()} }...", flush=True)
             summary = sync_index()
             print(f"Initial sync done: {summary}", flush=True)
-            print(f"Watching {TARGET_REPO_PATH} for changes (debounce=2500ms)...", flush=True)
+            print(f"Watching {[str(p) for p in watch_roots]} (debounce=2500ms)...", flush=True)
 
-            for changes in watch(TARGET_REPO_PATH, watch_filter=_watch_filter, debounce=2500):
+            for changes in watch(*watch_roots, watch_filter=_watch_filter, debounce=2500):
                 changed_files = {Path(path_str) for _change, path_str in changes}
                 print(f"Detected {len(changed_files)} changed file(s), syncing...", flush=True)
                 if len(changed_files) > 50:

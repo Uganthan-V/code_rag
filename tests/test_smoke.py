@@ -39,13 +39,14 @@ def test_schema_and_search_roundtrip() -> None:
             cur.execute(
                 f"""
                 INSERT INTO {db.TABLE_NAME}
-                    (file_path, chunk_index, language, start_line, end_line, code, embedding)
-                VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
-                ON CONFLICT (file_path, chunk_index) DO UPDATE SET
+                    (repo, file_path, chunk_index, language, start_line, end_line, code, embedding)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::vector)
+                ON CONFLICT (repo, file_path, chunk_index) DO UPDATE SET
                     code = EXCLUDED.code,
                     embedding = EXCLUDED.embedding;
                 """,
                 (
+                    "smoke-repo",
                     "src/smoke_sample.py",
                     0,
                     "python",
@@ -58,17 +59,21 @@ def test_schema_and_search_roundtrip() -> None:
         conn.commit()
 
         try:
-            hits = db.search_chunks(vec, limit=4, path_prefix="src/smoke_sample.py")
+            hits = db.search_chunks(vec, limit=4, path_prefix="src/smoke_sample.py", repo="smoke-repo")
             assert len(hits) == 1
+            assert hits[0]["repo"] == "smoke-repo"
             assert hits[0]["file_path"] == "src/smoke_sample.py"
             assert hits[0]["similarity"] > 0.99
 
-            chunks = mcp_server.get_file_chunks("src/smoke_sample.py")
+            chunks = mcp_server.get_file_chunks("src/smoke_sample.py", repo="smoke-repo")
             assert len(chunks) == 1
             assert "smoke_helper" in chunks[0]["code"]
         finally:
             with conn.cursor() as cur:
-                cur.execute(f"DELETE FROM {db.TABLE_NAME} WHERE file_path = %s;", ("src/smoke_sample.py",))
+                cur.execute(
+                    f"DELETE FROM {db.TABLE_NAME} WHERE repo = %s AND file_path = %s;",
+                    ("smoke-repo", "src/smoke_sample.py"),
+                )
             conn.commit()
 
 
